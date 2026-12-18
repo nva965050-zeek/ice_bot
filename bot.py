@@ -324,8 +324,11 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 def admin_only(fn):
     async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-        if not chat_id() or not await is_admin(ctx.bot, update.effective_user.id):
-            return await update.effective_message.reply_text("This command is for chat admins only.")
+        if not chat_id():
+            return await update.effective_message.reply_text("I'm not set up yet. A chat admin should run /setup first.")
+        uid = update.effective_user.id
+        if str(uid) != kv_get("booker_id") and not await is_admin(ctx.bot, uid):
+            return await update.effective_message.reply_text("This command is for chat admins and the organizer only.")
         return await fn(update, ctx)
     return wrapper
 
