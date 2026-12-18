@@ -2,9 +2,11 @@
 cost split after the game. Settings: see README.md.
 """
 import html
+import itertools
 import logging
 import math
 import os
+import random
 import sqlite3
 from datetime import datetime, timedelta, time
 from zoneinfo import ZoneInfo
@@ -30,6 +32,7 @@ GAME_TIME = _hm(os.environ.get("GAME_TIME", "08:30"))
 POLL_HOURS_BEFORE = float(os.environ.get("POLL_HOURS_BEFORE", "48"))
 DEADLINE_TIME = _hm(os.environ.get("DEADLINE_TIME", "14:00"))  # on the day before the game
 SETTLE_MIN_AFTER = float(os.environ.get("SETTLE_MIN_AFTER", "60"))
+TEAMS_TIME = _hm(os.environ.get("TEAMS_TIME", "19:00"))  # teams are posted at this time the day before
 ROUND_TO = int(os.environ.get("ROUND_TO", "1000"))  # round each share up to
 VENUE = os.environ.get("VENUE", "the rink")
 BOOKING_CONTACT = os.environ.get("BOOKING_CONTACT", "Michael on WhatsApp: https://wa.me/6281339976513")
@@ -52,6 +55,14 @@ CREATE TABLE IF NOT EXISTS votes(date TEXT, user_id INTEGER, status TEXT,
   paid INTEGER DEFAULT 0, PRIMARY KEY(date, user_id));
 CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT);
 """)
+for ddl in ("ALTER TABLE members ADD COLUMN level INTEGER DEFAULT 3",
+            "ALTER TABLE members ADD COLUMN goalie INTEGER DEFAULT 0",
+            "ALTER TABLE votes ADD COLUMN team TEXT",
+            "ALTER TABLE games ADD COLUMN teams_msg INTEGER"):
+    try:
+        db.execute(ddl)
+    except sqlite3.OperationalError:
+        pass  # column already exists
 
 
 def kv_get(key, default=None):
@@ -92,6 +103,10 @@ def deadline_dt(date):
     return datetime.combine(game_dt(date).date() - timedelta(days=1), DEADLINE_TIME, TZ)
 
 
+def teams_dt(date):
+    return datetime.combine(game_dt(date).date() - timedelta(days=1), TEAMS_TIME, TZ)
+
+
 def game_price(date):
     """Price set for this game with /price (e.g. a public holiday), else the weekday default."""
     return game(date)["price"] or PRICES[game_dt(date).weekday()]
@@ -99,7 +114,8 @@ def game_price(date):
 
 def votes(date, status):
     return db.execute(
-        "SELECT v.*, COALESCE(m.name,'?') AS name FROM votes v LEFT JOIN members m USING(user_id) "
+        "SELECT v.*, COALESCE(m.name,'?') AS name, COALESCE(m.level,3) AS level, "
+        "COALESCE(m.goalie,0) AS goalie FROM votes v LEFT JOIN members m USING(user_id) "
         "WHERE v.date=? AND v.status=? ORDER BY v.rowid", (date, status)).fetchall()
 
 
@@ -123,6 +139,76 @@ def next_game_date(now=None):
 def last_game():
     r = db.execute("SELECT date FROM games WHERE poll_msg IS NOT NULL ORDER BY date DESC LIMIT 1").fetchone()
     return r["date"] if r else None
+
+
+# ---------- teams ----------
+MARK = {"W": "⚪ ", "B": "⚫ ", "G": "🥅 ", None: ""}
+
+
+def balance(players):
+    """players: [(user_id, level)]. Returns two id lists of equal size (±1) whose total
+    levels are as close as possible; picks at random among the equally good splits."""
+    n = len(players)
+    if n > 18:  # too many combinations: deal sorted players in a snake order
+        order = sorted(players, key=lambda p: (-p[1], random.random()))
+        a = [p[0] for i, p in enumerate(order) if i % 4 in (0, 3)]
+        return a, [p[0] for p in order if p[0] not in a]
+    total, best, options = sum(l for _, l in players), None, []
+    for combo in itertools.combinations(range(n), n // 2):
+        diff = abs(total - 2 * sum(players[i][1] for i in combo))
+        if best is None or diff < best:
+            best, options = diff, [combo]
+        elif diff == best:
+            options.append(combo)
+    pick = set(random.choice(options))
+    return ([players[i][0] for i in pick], [players[i][0] for i in range(n) if i not in pick])
+
+
+def make_teams(date):
+    """(Re)split everyone who is in. Goalies are kept out of the split."""
+    yes = votes(date, "yes")
+    a, b = balance([(v["user_id"], v["level"]) for v in yes if not v["goalie"]])
+    if random.random() < 0.5:
+        a, b = b, a
+    for team, ids in (("W", a), ("B", b)):
+        for uid in ids:
+            db.execute("UPDATE votes SET team=? WHERE date=? AND user_id=?", (team, date, uid))
+    for v in yes:
+        if v["goalie"]:
+            db.execute("UPDATE votes SET team='G' WHERE date=? AND user_id=?", (date, v["user_id"]))
+
+
+def place_late(date, uid, status):
+    """After teams are posted they are not reshuffled: a late player joins the smaller
+    (then the weaker) team, a player who drops out is just removed."""
+    if not game(date)["teams_msg"]:
+        return
+    if status != "yes":
+        return db.execute("UPDATE votes SET team=NULL WHERE date=? AND user_id=?", (date, uid))
+    yes = votes(date, "yes")
+    me = next(v for v in yes if v["user_id"] == uid)
+    if me["team"]:
+        return
+    if me["goalie"]:
+        team = "G"
+    else:
+        size = {t: sum(1 for v in yes if v["team"] == t) for t in "WB"}
+        power = {t: sum(v["level"] for v in yes if v["team"] == t) for t in "WB"}
+        team = min("WB", key=lambda t: (size[t], power[t], random.random()))
+    db.execute("UPDATE votes SET team=? WHERE date=? AND user_id=?", (team, date, uid))
+
+
+def teams_text(date):
+    yes = votes(date, "yes")
+    lines = [f"🏒 <b>Teams – {title(date)}</b>"]
+    for team, label in (("W", "⚪ <b>White</b>"), ("B", "⚫ <b>Black</b>")):
+        names = [html.escape(v["name"]) for v in yes if v["team"] == team]
+        lines += ["", f"{label} ({len(names)}):"] + (names or ["—"])
+    goalies = [html.escape(v["name"]) for v in yes if v["team"] == "G"]
+    if goalies:
+        lines += ["", "🥅 <b>Goalie:</b> " + ", ".join(goalies)]
+    lines += ["", "Bring the right jersey. Colours stay as posted; late sign-ups join the smaller team."]
+    return "\n".join(lines)
 
 
 # ---------- texts ----------
@@ -150,7 +236,7 @@ def poll_text(date):
              f"Who's playing? We book with {MIN_PLAYERS}+ players. Please vote by {WD[dl.weekday()]} {dl:%H:%M}.",
              f"Rink rental: {money(game_price(date))}", "",
              f"✅ <b>I'm in ({len(yes)}):</b>"]
-    lines += [f"{i}. {html.escape(v['name'])}" for i, v in enumerate(yes, 1)] or ["—"]
+    lines += [f"{i}. {MARK[v['team']]}{html.escape(v['name'])}" for i, v in enumerate(yes, 1)] or ["—"]
     lines += ["", f"❌ <b>I'm out ({len(no)}):</b>",
               ", ".join(html.escape(v["name"]) for v in no) or "—"]
     if g["booked"] == 1:
@@ -195,6 +281,8 @@ async def refresh(bot, date):
     if g["poll_msg"]:
         closed = g["settled"] or g["booked"] == -1
         await safe_edit(bot, chat, g["poll_msg"], poll_text(date), None if closed else poll_kb(date))
+    if g["teams_msg"]:
+        await safe_edit(bot, chat, g["teams_msg"], teams_text(date), None)
     if g["settle_msg"]:
         await safe_edit(bot, chat, g["settle_msg"], settle_text(date), settle_kb(date))
 
@@ -207,6 +295,13 @@ async def post_poll(bot, date):
         await bot.pin_chat_message(chat, msg.message_id)
     except TelegramError:
         pass  # no pin rights: not a problem
+
+
+async def post_teams(bot, date):
+    make_teams(date)
+    msg = await bot.send_message(chat_id(), teams_text(date), parse_mode="HTML")
+    db.execute("UPDATE games SET teams_msg=? WHERE date=?", (msg.message_id, date))
+    await refresh(bot, date)  # team marks appear in the poll list
 
 
 async def send_booking_request(bot, date):
@@ -264,6 +359,9 @@ async def tick(ctx: ContextTypes.DEFAULT_TYPE, now=None):
                         await cancel_game(ctx.bot, date, "nobody signed up.")
                     else:
                         await send_booking_request(ctx.bot, date)
+            elif g["booked"] == 1 and not g["teams_msg"] and teams_dt(date) <= now < gdt:
+                if heads(date) >= 2:
+                    await post_teams(ctx.bot, date)
             elif not g["settled"] and g["booked"] == 1:
                 t = gdt + timedelta(minutes=SETTLE_MIN_AFTER)
                 if t <= now < t + timedelta(hours=12):
@@ -294,6 +392,7 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         status = rest[0]
         db.execute("INSERT INTO votes(date,user_id,status) VALUES(?,?,?) "
                    "ON CONFLICT(date,user_id) DO UPDATE SET status=excluded.status", (date, u.id, status))
+        place_late(date, u.id, status)
         await q.answer("You're in!" if status == "yes" else "Got it, you're out")
         await refresh(ctx.bot, date)
         if not g["book_sent"] and heads(date) >= MIN_PLAYERS:
@@ -359,7 +458,9 @@ async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"Payment details: {kv_get('pay_details', 'not set')}\n"
         f"Organizer: {kv_get('booker_name', 'not set')}\n\n"
         "Admins: /price 2100000 (this game only, e.g. public holiday), /details text, "
-        "/booker (reply to a person), /poll, /add and /del (reply to a player)")
+        "/booker (reply to a person), /poll, /add and /del (reply to a player), /teams (post or reshuffle).\n"
+        f"Teams are posted at {TEAMS_TIME:%H:%M} the day before, once the rink is booked. "
+        "Player levels: /levels in a private chat with me.")
 
 
 @admin_only
@@ -408,6 +509,7 @@ async def _fix(update: Update, ctx, status):
     db.execute("INSERT INTO votes(date,user_id,status) VALUES(?,?,?) "
                "ON CONFLICT(date,user_id) DO UPDATE SET status=excluded.status",
                (date, reply.from_user.id, status))
+    place_late(date, reply.from_user.id, status)
     await refresh(ctx.bot, date)
     await update.message.reply_text(f"{title(date)}: {reply.from_user.full_name} "
                                     + ("added" if status == "yes" else "removed") + ". Lists updated.")
@@ -423,11 +525,72 @@ async def cmd_del(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await _fix(update, ctx, "no")
 
 
+@admin_only
+async def cmd_teams(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Post the teams now, or reshuffle them if already posted."""
+    date = last_game()
+    if not date or game(date)["settled"] or game(date)["booked"] == -1 or heads(date) < 2:
+        return await update.message.reply_text("No open game with at least 2 players.")
+    if game(date)["teams_msg"]:
+        make_teams(date)
+        await refresh(ctx.bot, date)
+        return await update.message.reply_text(f"Teams for {title(date)} reshuffled, see the updated list.")
+    await post_teams(ctx.bot, date)
+
+
+def _roster():
+    return db.execute("SELECT * FROM members ORDER BY name COLLATE NOCASE, user_id").fetchall()
+
+
+def _private(fn):
+    async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        if update.effective_chat.type != "private":
+            return await update.effective_message.reply_text("Send me this command in a private chat.")
+        return await fn(update, ctx)
+    return admin_only(wrapper)
+
+
+@_private
+async def cmd_levels(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    rows = _roster()
+    if not rows:
+        return await update.message.reply_text("Nobody has voted yet, so I don't know any players.")
+    lines = [f"{i}. {m['name']} — {m['level']}" + (" 🥅" if m["goalie"] else "") for i, m in enumerate(rows, 1)]
+    await update.message.reply_text(
+        "Players and levels (1 = beginner … 5 = strongest, 3 by default):\n" + "\n".join(lines)
+        + "\n\n/level <number> <1-5> — set a level\n/goalie <number> — goalie on/off")
+
+
+def _pick(args):
+    rows = _roster()
+    if args and args[0].isdigit() and 1 <= int(args[0]) <= len(rows):
+        return rows[int(args[0]) - 1]
+
+
+@_private
+async def cmd_level(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    m = _pick(ctx.args)
+    if not m or len(ctx.args) < 2 or ctx.args[1] not in "12345" or len(ctx.args[1]) != 1:
+        return await update.message.reply_text("Usage: /level <number from /levels> <1-5>")
+    db.execute("UPDATE members SET level=? WHERE user_id=?", (int(ctx.args[1]), m["user_id"]))
+    await update.message.reply_text(f"{m['name']}: level {ctx.args[1]}")
+
+
+@_private
+async def cmd_goalie(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    m = _pick(ctx.args)
+    if not m:
+        return await update.message.reply_text("Usage: /goalie <number from /levels>")
+    db.execute("UPDATE members SET goalie=? WHERE user_id=?", (0 if m["goalie"] else 1, m["user_id"]))
+    await update.message.reply_text(f"{m['name']}: " + ("skater" if m["goalie"] else "goalie 🥅"))
+
+
 def main():
     app = Application.builder().token(TOKEN).build()
     for name, fn in [("setup", cmd_setup), ("status", cmd_status), ("start", cmd_status), ("help", cmd_status),
                      ("price", cmd_price), ("details", cmd_details), ("booker", cmd_booker), ("poll", cmd_poll),
-                     ("add", cmd_add), ("del", cmd_del)]:
+                     ("add", cmd_add), ("del", cmd_del),
+                     ("teams", cmd_teams), ("levels", cmd_levels), ("level", cmd_level), ("goalie", cmd_goalie)]:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.job_queue.run_repeating(tick, interval=60, first=5)
