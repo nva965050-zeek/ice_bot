@@ -388,9 +388,12 @@ async def cmd_booker(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 @admin_only
 async def cmd_poll(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    date = next_game_date()
+    # first game whose decision deadline is still ahead (otherwise it would be cancelled right away)
+    now = datetime.now(TZ)
+    date = next(d for d in ((now + timedelta(days=o)).date().isoformat() for o in range(1, 10))
+                if game_dt(d).weekday() in PRICES and deadline_dt(d) > now)
     if game(date)["poll_msg"]:
-        return await update.message.reply_text("The poll for the next game already exists.")
+        return await update.message.reply_text(f"The poll for {title(date)} already exists.")
     await post_poll(ctx.bot, date)
 
 
