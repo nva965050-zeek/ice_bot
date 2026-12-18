@@ -38,6 +38,8 @@ DB_PATH = os.environ.get("DB_PATH", "hockey.db")
 WD = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("hockey")
+for noisy in ("httpx", "apscheduler"):  # httpx logs request URLs, which contain the bot token
+    logging.getLogger(noisy).setLevel(logging.WARNING)
 
 # ---------- database ----------
 db = sqlite3.connect(DB_PATH, isolation_level=None)
